@@ -128,7 +128,7 @@ int GStreamerClient::listen()
     GstElement *videoconvert = gst_element_factory_make("videoconvert", "convert");
     GstElement *appsink = gst_element_factory_make("appsink", "appsink");
 
-    // Элементы для записи (логирования)
+    // Элементы для записи (логирования) - только когда есть поток
     GstElement *tee = gst_element_factory_make("tee", "tee");
     GstElement *record_queue = gst_element_factory_make("queue", "record_queue");
     GstElement *stream_queue = gst_element_factory_make("queue", "stream_queue");
@@ -143,12 +143,21 @@ int GStreamerClient::listen()
         return -1;
     }
 
-    // Настройка источника
+    // Настройка источника - используем более гибкие caps
+    // Важно: пробелы после запятых в caps строке могут вызывать проблемы на некоторых системах
+    GstCaps *src_caps = gst_caps_new_simple("application/x-rtp",
+                                            "media", G_TYPE_STRING, "video",
+                                            "clock-rate", G_TYPE_INT, 90000,
+                                            "encoding-name", G_TYPE_STRING, "H264",
+                                            "payload", G_TYPE_INT, 96,
+                                            NULL);
     g_object_set(udpsrc,
                  "port", PORT_CLIENT,
-                 "caps", gst_caps_from_string("application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96"),
                  "buffer-size", 2097152,
+                 "caps", src_caps,
+                 "timeout", (guint64)0,  // Не устанавливать таймаут - ждать бесконечно
                  NULL);
+    gst_caps_unref(src_caps);
 
     // Настройка декодера
     g_object_set(avdec_h264,
@@ -174,6 +183,12 @@ int GStreamerClient::listen()
     g_object_set(filesink,
                  "location", "client_recording.mp4",
                  "sync", FALSE,
+                 NULL);
+    
+    // Важно: mp4mux должен быть в режиме stream для работы с live-потоком
+    g_object_set(mp4mux,
+                 "streamable", TRUE,
+                 "faststart", TRUE,
                  NULL);
 
     // Добавляем ВСЕ элементы в пайплайн
@@ -241,16 +256,31 @@ int GStreamerClient::listen()
     bus_data->main_loop = main_loop;
 
     /* Запуск пайплайнов */
+    // Сначала переводим в PAUSED для преролла, затем в PLAYING
+    ret = gst_element_set_state(pipeline, GST_STATE_PAUSED);
+    if (ret == GST_STATE_CHANGE_FAILURE)
+    {
+        g_printerr("Unable to set pipeline to PAUSED.\n");
+        gst_object_unref(pipeline);
+        g_free(bus_data);
+        return -1;
+    }
+    
+    // Ждем немного для инициализации сети
+    g_usleep(100000); // 100ms
+    
     ret = gst_element_set_state(pipeline, GST_STATE_PLAYING);
     if (ret == GST_STATE_CHANGE_FAILURE)
     {
-        g_printerr("Unable to set main pipeline to PLAYING.\n");
+        g_printerr("Unable to set pipeline to PLAYING.\n");
         gst_object_unref(pipeline);
         g_free(bus_data);
         return -1;
     }
 
     g_print("Client pipeline started. Recording to 'client_recording.mp4'...\n");
+    g_print("Waiting for video stream on port %d...\n", PORT_CLIENT);
+    g_print("Note: Pipeline will wait for incoming RTP packets.\n");
 
     /* Ожидание событий */
     bus = gst_element_get_bus(pipeline);
